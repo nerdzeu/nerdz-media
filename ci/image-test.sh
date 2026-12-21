@@ -63,8 +63,8 @@ for _ in $(seq 30); do
     curl -sf "$api/health" >/dev/null && break
     sleep 1
 done
-docker exec "$id-media" wget -q -O - http://127.0.0.1:8080/v1/media/health | grep -q '"success":true' \
-    || fail "the HEALTHCHECK command"
+health=$(docker exec "$id-media" wget -q -O - http://127.0.0.1:8080/v1/media/health) || fail "the HEALTHCHECK command"
+[[ $(jq -r .success <<< "$health") == true ]] || fail "health: $health"
 echo ok
 
 # the files to upload, made by the tools of the image
@@ -88,7 +88,7 @@ img=$(jq -r .data.id <<< "$r")
 for k in "$img.webp" "$img.thumb.webp"; do
     stored "$k" || fail "image: $k not in the bucket"
 done
-head -c 12 "$tmp/gw/nerdz-media/$img.webp" | grep -q WEBP || fail "image: not a WebP"
+[[ $(head -c 12 "$tmp/gw/nerdz-media/$img.webp" | tail -c 4) == WEBP ]] || fail "image: not a WebP"
 echo ok
 
 step "upload a video, wait for it"

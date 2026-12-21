@@ -12,7 +12,7 @@ docker run --rm -i hadolint/hadolint:v2.17.0 hadolint --failure-threshold error 
 echo "ok"
 
 step "ci/*.sh: shellcheck"
-docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:v0.11.0 ci/*.sh
+docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:v0.12.0 ci/*.sh
 echo "ok"
 
 # Dockerfile best practices, without building (images are built only on release)
