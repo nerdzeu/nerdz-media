@@ -1,0 +1,288 @@
+/*
+Copyright (C) 2026 Paolo Galeone <nessuno@nerdz.eu>
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+package main
+
+import (
+	"context"
+	"database/sql"
+	_ "embed"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/lib/pq"
+)
+
+//go:embed db/migrations/001_media.sql
+var migration string
+
+// Kinds and statuses of a Media.
+const (
+	KindImage = "image"
+	KindVideo = "video"
+
+	StatusProcessing = "processing"
+	StatusReady      = "ready"
+	StatusFailed     = "failed"
+	StatusDeleting   = "deleting" // its objects are being deleted: the row goes last
+)
+
+// Media is a row of the media table.
+type Media struct {
+	ID         string
+	Owner      uint64
+	Kind       string
+	Status     string
+	Error      string
+	UploadSize int64
+	Size       int64
+	Width      int
+	Height     int
+	Duration   float64
+	CreatedAt  time.Time
+}
+
+// Store is the database: the media table, and the OAuth2 tokens of nerdz-api.
+type Store struct {
+	db *sql.DB
+}
+
+var errNotFound = errors.New("not found")
+
+// OpenStore connects to the database and creates the media table, if missing.
+func OpenStore(ctx context.Context, dsn string) (*Store, error) {
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(10)
+	db.SetConnMaxIdleTime(5 * time.Minute)
+	if _, err := db.ExecContext(ctx, migration); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &Store{db: db}, nil
+}
+
+// Close closes the database.
+func (s *Store) Close() error { return s.db.Close() }
+
+// Token is what an access token of nerdz-api grants.
+type Token struct {
+	User   uint64
+	Scopes []string // the full scopes: media:read,write is media:read and media:write
+}
+
+// Can reports whether the token has the scope, like name:write.
+func (t *Token) Can(scope string) bool {
+	for _, s := range t.Scopes {
+		if s == scope {
+			return true
+		}
+	}
+	return false
+}
+
+// TokenByAccess returns the token, when it exists, it is not expired and its user exists.
+// It is the check of nerdz-api (OAuth2Storage.LoadAccess): the website issues its own tokens
+// by inserting them in oauth2_access, and the API finds them there.
+func (s *Store) TokenByAccess(ctx context.Context, access string) (*Token, error) {
+	var t Token
+	var scope string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT a.user_id, a.scope
+		FROM oauth2_access a
+		JOIN oauth2_clients c ON c.id = a.client_id
+		JOIN users u ON u.counter = a.user_id
+		WHERE a.access_token = $1
+		AND a.created_at + a.expires_in * INTERVAL '1 second' > timezone('utc', now())`, access).Scan(&t.User, &scope)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	t.Scopes = fullScopes(scope)
+	return &t, nil
+}
+
+// fullScopes splits a scope string, "media:read,write profile:read", in its full scopes:
+// media:read, media:write, profile:read.
+func fullScopes(scope string) []string {
+	var ret []string
+	for _, s := range strings.Fields(scope) {
+		name, perms, ok := strings.Cut(s, ":")
+		if !ok {
+			continue
+		}
+		for _, p := range strings.Split(perms, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				ret = append(ret, strings.ToLower(name)+":"+strings.ToLower(p))
+			}
+		}
+	}
+	return ret
+}
+
+// Usage returns the files uploaded by owner in the last 24 hours, and their bytes.
+func (s *Store) Usage(ctx context.Context, owner uint64) (files int, bytes int64, err error) {
+	err = s.db.QueryRowContext(ctx, `
+		SELECT count(*), coalesce(sum(upload_size), 0) FROM media
+		WHERE owner = $1 AND created_at > timezone('utc', now()) - INTERVAL '1 day'`, owner).Scan(&files, &bytes)
+	return
+}
+
+// Create inserts m, processing, with a new random id. It returns the id.
+func (s *Store) Create(ctx context.Context, m *Media) error {
+	for range 5 {
+		m.ID = newID()
+		err := s.db.QueryRowContext(ctx, `
+			INSERT INTO media (id, owner, kind, status, upload_size, width, height, duration)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING created_at`,
+			m.ID, m.Owner, m.Kind, StatusProcessing, m.UploadSize, m.Width, m.Height, m.Duration).Scan(&m.CreatedAt)
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && pqErr.Code == "23505" { // unique_violation: the id is taken
+			continue
+		}
+		if err == nil {
+			m.Status = StatusProcessing
+		}
+		return err
+	}
+	return errors.New("no free id after 5 attempts")
+}
+
+// Ready marks the file as stored. It returns false when the file is no longer processing:
+// it was deleted while it was being processed.
+func (s *Store) Ready(ctx context.Context, id string, size int64, width, height int, duration float64) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE media SET status = $2, size = $3, width = $4, height = $5, duration = $6, error = ''
+		WHERE id = $1 AND status = $7`, id, StatusReady, size, width, height, duration, StatusProcessing)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// Fail marks the file as failed, with the reason the user reads.
+func (s *Store) Fail(ctx context.Context, id, reason string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE media SET status = $2, error = $3 WHERE id = $1 AND status = $4`,
+		id, StatusFailed, reason, StatusProcessing)
+	return err
+}
+
+const mediaColumns = `id, owner, kind, status, error, upload_size, size, width, height, duration, created_at`
+
+func scanMedia(row interface{ Scan(...any) error }) (*Media, error) {
+	var m Media
+	err := row.Scan(&m.ID, &m.Owner, &m.Kind, &m.Status, &m.Error, &m.UploadSize, &m.Size,
+		&m.Width, &m.Height, &m.Duration, &m.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errNotFound
+	}
+	return &m, err
+}
+
+// Get returns the file id of owner.
+func (s *Store) Get(ctx context.Context, owner uint64, id string) (*Media, error) {
+	return scanMedia(s.db.QueryRowContext(ctx,
+		`SELECT `+mediaColumns+` FROM media WHERE id = $1 AND owner = $2 AND status <> $3`, id, owner, StatusDeleting))
+}
+
+// List returns the files of owner, the newest first: at most limit, older than the file
+// older (its id) when it is not empty.
+func (s *Store) List(ctx context.Context, owner uint64, older string, limit int) ([]*Media, error) {
+	var rows *sql.Rows
+	var err error
+	if older == "" {
+		rows, err = s.db.QueryContext(ctx, `SELECT `+mediaColumns+` FROM media WHERE owner = $1 AND status <> $3
+			ORDER BY created_at DESC, id DESC LIMIT $2`, owner, limit, StatusDeleting)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `SELECT `+mediaColumns+` FROM media m WHERE owner = $1 AND status <> $4
+			AND (created_at, id) < (SELECT created_at, id FROM media WHERE id = $2 AND owner = $1)
+			ORDER BY created_at DESC, id DESC LIMIT $3`, owner, older, limit, StatusDeleting)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	ret := []*Media{}
+	for rows.Next() {
+		m, err := scanMedia(rows)
+		if err != nil {
+			return nil, err
+		}
+		ret = append(ret, m)
+	}
+	return ret, rows.Err()
+}
+
+// MarkDeleting marks the file as being deleted: it is no longer listed, and its worker can't
+// mark it ready.
+func (s *Store) MarkDeleting(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE media SET status = $2 WHERE id = $1`, id, StatusDeleting)
+	return err
+}
+
+// Delete deletes the row of the file.
+func (s *Store) Delete(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM media WHERE id = $1`, id)
+	return err
+}
+
+// FailInterrupted marks as failed the files still processing: at start, their uploads are
+// gone with the previous process.
+func (s *Store) FailInterrupted(ctx context.Context) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE media SET status = $1, error = $2 WHERE status = $3`,
+		StatusFailed, "interrupted: upload it again", StatusProcessing)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// Leftovers returns the files that have to leave the bucket: the ones whose owner no longer
+// exists, and the ones whose deletion did not complete.
+func (s *Store) Leftovers(ctx context.Context, limit int) ([]*Media, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+mediaColumns+` FROM media m
+		WHERE status = $2 OR NOT EXISTS (SELECT 1 FROM users u WHERE u.counter = m.owner) LIMIT $1`, limit, StatusDeleting)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var ret []*Media
+	for rows.Next() {
+		m, err := scanMedia(rows)
+		if err != nil {
+			return nil, err
+		}
+		ret = append(ret, m)
+	}
+	return ret, rows.Err()
+}
+
+// DeleteFailedBefore deletes the rows of the uploads that failed before t: nothing of them
+// is in the bucket.
+func (s *Store) DeleteFailedBefore(ctx context.Context, t time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM media WHERE status = $1 AND created_at < $2`, StatusFailed, t.UTC())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}

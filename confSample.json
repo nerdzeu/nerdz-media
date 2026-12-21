@@ -1,0 +1,23 @@
+{
+    "Port": 8080,
+
+    "DbUsername": "nerdz",
+    "DbPassword": "nerdz",
+    "DbName": "nerdz",
+    "DbHost": "postgres",
+    "DbPort": 5432,
+    "DbSSLMode": "disable",
+
+    "R2AccountID": "<the account id of Cloudflare>",
+    "R2AccessKeyID": "<the access key id of an R2 token, Object Read & Write on the bucket>",
+    "R2SecretAccessKey": "<its secret access key>",
+    "R2Bucket": "nerdz-media",
+
+    "PublicURL": "https://i.nerdz.eu",
+
+    "CloudflareZoneID": "<the zone id of nerdz.eu>",
+    "CloudflareAPIToken": "<a token with Zone, Cache Purge on nerdz.eu>",
+
+    "TempDir": "/tmp/nerdz-media",
+    "VideoThreads": 4
+}

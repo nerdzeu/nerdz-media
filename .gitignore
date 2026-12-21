@@ -1,0 +1,4 @@
+*.test
+nerdz-media
+runtime/
+.vscode/
