@@ -34,7 +34,7 @@ The original is never stored: it lives in a temporary file while it is converted
 The API is on `api.nerdz.eu` (nginx sends `/v1/media` here). It answers in the envelope of nerdz-api:
 `{data, message, humanMessage, status, success}`. Every request needs an access token of
 nerdz-api, `Authorization: Bearer <token>`, with the scope `media:write` (`media:read` is
-enough to read). The website issues its own tokens to its logged-in users, as it does for the
+enough to read), or `base:write` (`base:read`): base is every scope, as in nerdz-api. The website issues its own tokens to its logged-in users, as it does for the
 notifications.
 
 | | | |

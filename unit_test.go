@@ -73,6 +73,27 @@ func TestFullScopes(t *testing.T) {
 	}
 }
 
+func TestGrants(t *testing.T) {
+	for _, c := range []struct {
+		scope       string
+		read, write bool
+	}{
+		{"media:read", true, false},
+		{"media:write", true, true},
+		{"media:read,write", true, true},
+		{"base:read", true, false},
+		{"base:write", true, true},
+		{"base:read,write", true, true},
+		{"notifications:read profile:write", false, false},
+		{"", false, false},
+	} {
+		tok := &Token{Scopes: fullScopes(c.scope)}
+		if tok.Grants(ScopeRead) != c.read || tok.Grants(ScopeWrite) != c.write {
+			t.Errorf("%q: read %v write %v, want %v %v", c.scope, tok.Grants(ScopeRead), tok.Grants(ScopeWrite), c.read, c.write)
+		}
+	}
+}
+
 func TestVideoFilter(t *testing.T) {
 	sdr := videoFilter(&videoInfo{Transfer: "bt709"}, 1920)
 	if strings.Contains(sdr, "tonemap") || !strings.HasSuffix(sdr, "format=yuv420p") {

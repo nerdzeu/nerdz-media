@@ -98,6 +98,17 @@ func (t *Token) Can(scope string) bool {
 	return false
 }
 
+// Grants reports whether the token grants the scope of the media, as nerdz-api (rest.IsGranted)
+// grants its own: the scope, or base with the same permission, base being every scope. Here
+// write grants read too: media:read is granted by media:write and base:write as well.
+func (t *Token) Grants(scope string) bool {
+	_, perm, _ := strings.Cut(scope, ":")
+	if t.Can(scope) || t.Can("base:"+perm) {
+		return true
+	}
+	return scope == ScopeRead && t.Grants(ScopeWrite)
+}
+
 // TokenByAccess returns the token, when it exists, it is not expired and its user exists.
 // It is the check of nerdz-api (OAuth2Storage.LoadAccess): the website issues its own tokens
 // by inserting them in oauth2_access, and the API finds them there.

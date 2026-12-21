@@ -33,8 +33,8 @@ import (
 	"time"
 )
 
-// The scopes of the media: the tokens of nerdz-api grant them (the website issues its own,
-// media:write, like the one of its live notifications).
+// The scopes of the media: the tokens of nerdz-api grant them, as base does (the website issues
+// its own, media:write, like the one of its live notifications).
 const (
 	ScopeRead  = "media:read"
 	ScopeWrite = "media:write"
@@ -135,7 +135,7 @@ type ctxKey struct{}
 func tokenOf(r *http.Request) *Token { return r.Context().Value(ctxKey{}).(*Token) }
 
 // auth requires an access token of nerdz-api, in Authorization: Bearer, with scope:
-// media:write grants media:read too.
+// media:write grants media:read too, and base:read and base:write grant the same (Token.Grants).
 func (s *Server) auth(scope string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		access, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -154,7 +154,7 @@ func (s *Server) auth(scope string, next http.HandlerFunc) http.HandlerFunc {
 			s.fail(w, r, err)
 			return
 		}
-		if !t.Can(scope) && (scope != ScopeRead || !t.Can(ScopeWrite)) {
+		if !t.Grants(scope) {
 			writeError(w, http.StatusForbidden, "Required scope ("+scope+") is missing")
 			return
 		}
