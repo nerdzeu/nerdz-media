@@ -5,6 +5,7 @@
 #
 #   docker build -t nerdz-media-local . && ci/image-test.sh nerdz-media-local
 set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 image=${1:?usage: ci/image-test.sh IMAGE}
 
 PG_IMAGE=postgres:18.7-trixie
@@ -42,6 +43,10 @@ CREATE TABLE oauth2_clients (id bigint PRIMARY KEY);
 CREATE TABLE oauth2_access (id bigserial PRIMARY KEY, client_id bigint NOT NULL, access_token text NOT NULL,
     created_at timestamp without time zone DEFAULT timezone('utc'::text, now()) NOT NULL,
     expires_in bigint NOT NULL, scope text NOT NULL, user_id bigint NOT NULL);
+-- as 013_reactions.sql of nerdz-api
+CREATE TABLE reaction_images (name varchar(32) NOT NULL UNIQUE, media varchar(48) NOT NULL UNIQUE,
+    "from" bigint REFERENCES users(counter) ON DELETE CASCADE, width integer NOT NULL, height integer NOT NULL);
+CREATE FUNCTION reaction_upload_missing(me bigint) RETURNS bigint LANGUAGE sql AS 'SELECT 0::bigint';
 INSERT INTO users VALUES (1);
 INSERT INTO oauth2_clients VALUES (1);
 INSERT INTO oauth2_access (client_id, access_token, expires_in, scope, user_id) VALUES (1, 'ci-token', 3600, 'media:write', 1);
@@ -117,6 +122,16 @@ r=$(curl -s -X DELETE -H "Authorization: Bearer ci-token" "$api/avatar")
 stored "${url##*/}" && fail "avatar removed: ${url##*/} still in the bucket"
 echo ok
 
+step "reaction: upload, delete"
+r=$(curl -s -X PUT -H "Authorization: Bearer ci-token" --data-binary "@$tmp/files/photo.jpg" "$api/reactions/ci_test")
+url=$(jq -r .data.url <<< "$r")
+[[ $url == https://i.example/*.webp ]] || fail "reaction: $r"
+stored "${url##*/}" || fail "reaction: ${url##*/} not in the bucket"
+r=$(curl -s -X DELETE -H "Authorization: Bearer ci-token" "$api/reactions/ci_test")
+[[ $(jq -r .status <<< "$r") == 200 ]] || fail "reaction deleted: $r"
+stored "${url##*/}" && fail "reaction deleted: ${url##*/} still in the bucket"
+echo ok
+
 step "list, delete"
 r=$(curl -s -H "Authorization: Bearer ci-token" "$api")
 [[ $(jq -r '.data | map(.id) | join(" ")' <<< "$r") == "$vid $img" ]] || fail "list: $r"
@@ -124,7 +139,8 @@ for m in "$img" "$vid"; do
     r=$(curl -s -X DELETE -H "Authorization: Bearer ci-token" "$api/$m")
     [[ $(jq -r .status <<< "$r") == 200 ]] || fail "delete: $r"
 done
-# versitygw keeps its own files there, hidden; the default profile picture stays
-[[ $(cd "$tmp/gw/nerdz-media" && echo *) == "avatar.128.webp avatar.256.webp avatar.64.webp" ]] || fail "delete: left in the bucket: $(ls "$tmp/gw/nerdz-media")"
+# versitygw keeps its own files there, hidden; the default profile picture and the basic reactions stay
+basic=$(cd reactions && echo avatar.128.webp avatar.256.webp avatar.64.webp *.webp)
+[[ $(cd "$tmp/gw/nerdz-media" && echo *) == "$basic" ]] || fail "delete: left in the bucket: $(ls "$tmp/gw/nerdz-media")"
 [[ $(curl -s -o /dev/null -w '%{http_code}' "$api") == 401 ]] || fail "no token: not 401"
 echo ok
