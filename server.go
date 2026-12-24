@@ -79,6 +79,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /v1/media/{id}", s.auth(ScopeWrite, s.delete))
 	mux.HandleFunc("PUT /v1/media/avatar", s.auth(ScopeWrite, s.putAvatar))
 	mux.HandleFunc("DELETE /v1/media/avatar", s.auth(ScopeWrite, s.deleteAvatar))
+	mux.HandleFunc("PUT /v1/media/reactions/{name}", s.auth(ScopeWrite, s.putReaction))
+	mux.HandleFunc("DELETE /v1/media/reactions/{name}", s.auth(ScopeWrite, s.deleteReaction))
 	mux.HandleFunc("GET /v1/media/health", s.health)
 	return cors(mux)
 }

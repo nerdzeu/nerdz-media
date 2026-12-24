@@ -47,6 +47,8 @@ notifications.
 | `DELETE /v1/media/<id>` | deletes the file, its objects and their copies in the cache | |
 | `PUT /v1/media/avatar` | sets the user's profile picture: an image, sent as in `POST /v1/media` | the previous one is deleted |
 | `DELETE /v1/media/avatar` | removes it: the default one is shown | |
+| `PUT /v1/media/reactions/<name>` | adds a custom reaction for everyone: an image, animated or not, at most 8 MB, sent as in `POST /v1/media` | `201`; `403` below 1000 comments; `409`: the name is taken |
+| `DELETE /v1/media/reactions/<name>` | deletes it, if it is the user's: it leaves the messages too | |
 | `GET /v1/media/health` | no token: the database is reachable | |
 
 A file:
@@ -81,6 +83,22 @@ start), or empty (never set here: the one of Gravatar). The column comes from ne
 (`db/migrations/012_avatars.sql`): run that before deploying this version. The profile pictures are not in
 the list of the user's files.
 
+A custom reaction (at most 128 pixels a side; `still` is its first frame):
+
+```json
+{
+  "name": "party_cat", "url": "https://i.nerdz.eu/aB3xK9q.webp",
+  "still": "https://i.nerdz.eu/aB3xK9q.thumb.webp", "width": 128, "height": 96
+}
+```
+
+The reactions are in `reaction_images`, a table of nerdz-api (`db/migrations/013_reactions.sql`: run that
+before deploying this version), that the website and nerdz-api read. The basic set is in
+[reactions/](reactions/README.md), and the service puts it in the bucket at start; the users with
+1000 comments (`reaction_upload_missing`, in the same migration) upload the custom ones, at most 50 each.
+An administrator removes one by deleting its row: the hourly sweep deletes the files. The custom
+reactions are not in the list of the user's files.
+
 Only the owner sees and deletes a file. A file of another user is `404`.
 
 ## How it runs
@@ -93,8 +111,8 @@ Only the owner sees and deletes a file. A file of another user is `404`.
   (`VideoQueue`, `VideoWorkers`): VP9 runs at about real time on 4 threads.
 - The `media` table (`db/migrations/001_media.sql`) is created at start, if it is missing.
   Tokens are checked the way nerdz-api checks them, in `oauth2_access`.
-- Once an hour, the service deletes the files of the users who no longer exist, and the uploads
-  that failed more than a day ago.
+- Once an hour, the service deletes the files of the users who no longer exist, the ones of the
+  reactions no longer listed, and the uploads that failed more than a day ago.
 
 ## Configuration
 
