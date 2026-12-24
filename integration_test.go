@@ -115,7 +115,14 @@ func setup(t *testing.T, change func(*Config)) *env {
 			id bigserial PRIMARY KEY, client_id bigint NOT NULL, access_token text NOT NULL,
 			created_at timestamp without time zone DEFAULT timezone('utc'::text, now()) NOT NULL,
 			expires_in bigint NOT NULL, scope text NOT NULL, user_id bigint NOT NULL);
-		TRUNCATE media, users, oauth2_clients, oauth2_access;
+		CREATE TABLE IF NOT EXISTS reaction_images (
+			name varchar(32) NOT NULL UNIQUE, media varchar(48) NOT NULL UNIQUE,
+			"from" bigint REFERENCES users(counter) ON DELETE CASCADE, width integer NOT NULL, height integer NOT NULL);
+		-- user 2 has too few comments to upload reactions
+		CREATE OR REPLACE FUNCTION reaction_upload_missing(me bigint) RETURNS bigint LANGUAGE sql AS
+			'SELECT CASE me WHEN 2 THEN 7 ELSE 0 END::bigint';
+		TRUNCATE media, users, oauth2_clients, oauth2_access, reaction_images;
+		INSERT INTO reaction_images VALUES ('heart', 'reaction-heart', NULL, 96, 96);
 		INSERT INTO users VALUES (1), (2);
 		INSERT INTO oauth2_clients VALUES (1);
 		INSERT INTO oauth2_access (client_id, access_token, expires_in, scope, user_id) VALUES
@@ -577,15 +584,24 @@ func TestAvatar(t *testing.T) {
 	}
 }
 
-func TestGIF(t *testing.T) {
-	e := setup(t, nil)
+// gifClip is an animated GIF of one second.
+func gifClip(t *testing.T) []byte {
+	t.Helper()
 	p := filepath.Join(t.TempDir(), "anim.gif")
 	if out, err := exec.Command("ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi",
 		"-i", "testsrc2=s=160x120:r=10", "-t", "1", p).CombinedOutput(); err != nil {
 		t.Fatalf("ffmpeg: %v: %s", err, out)
 	}
-	gif, _ := os.ReadFile(p)
-	status, m, msg := e.upload("write1", gif)
+	gif, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return gif
+}
+
+func TestGIF(t *testing.T) {
+	e := setup(t, nil)
+	status, m, msg := e.upload("write1", gifClip(t))
 	if status != 201 || m.Width != 160 || m.Height != 120 {
 		t.Fatalf("gif: %d %s %+v", status, msg, m)
 	}
@@ -687,5 +703,118 @@ func TestQuotaAndSweep(t *testing.T) {
 	_ = e.store.db.QueryRow(`SELECT count(*) FROM media`).Scan(&n)
 	if n != 0 {
 		t.Errorf("%d rows left", n)
+	}
+}
+
+func TestReactions(t *testing.T) {
+	e := setup(t, nil)
+	put := func(token, name string, file []byte) (int, *ReactionJSON, string) {
+		t.Helper()
+		status, r := e.do(http.MethodPut, "/v1/media/reactions/"+name, token, "application/octet-stream", bytes.NewReader(file))
+		var j ReactionJSON
+		if r.Success {
+			if err := json.Unmarshal(r.Data, &j); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return status, &j, r.Message
+	}
+	rows := func(table string) (n int) {
+		t.Helper()
+		if err := e.store.db.QueryRow(`SELECT count(*) FROM ` + table).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// the basic set: an animation and a still for each
+	if err := e.srv.StoreBasicReactions(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	basic := len(e.bucket.objects)
+	if data, ct := e.bucket.get("reaction-heart.webp"); basic != 40 || ct != "image/webp" || !bytes.Contains(data, []byte("ANIM")) {
+		t.Fatalf("the basic set: %d objects, heart %q", basic, ct)
+	}
+	if data, _ := e.bucket.get("reaction-heart.thumb.webp"); data == nil || bytes.Contains(data, []byte("ANIM")) {
+		t.Error("the still of heart")
+	}
+
+	// refused: nothing is stored
+	gif := gifClip(t)
+	for _, c := range []struct {
+		token, name string
+		file        []byte
+		status      int
+	}{
+		{"read1", "party_cat", gif, 403},
+		{"all2", "party_cat", gif, 403}, // too few comments
+		{"write1", "heart", gif, 409},
+		{"write1", "Party", gif, 400},
+		{"write1", "x", gif, 400},
+		{"write1", "party_cat", []byte("<svg/>"), 415},
+		{"write1", "party_cat", clip(t, 1), 415},
+		{"write1", "party_cat", []byte("GIF89a broken"), 422},
+	} {
+		if status, _, msg := put(c.token, c.name, c.file); status != c.status {
+			t.Errorf("%s %s: %d %s, want %d", c.token, c.name, status, msg, c.status)
+		}
+	}
+	if len(e.bucket.objects) != basic || rows("media") != 0 {
+		t.Fatalf("refused, but stored: %d objects, %d rows", len(e.bucket.objects), rows("media"))
+	}
+
+	// a GIF: still animated, small, lossy; its still is not animated
+	status, r, msg := put("write1", "party_cat", gif)
+	if status != 201 || r.Name != "party_cat" || r.Width != 128 || r.Height != 96 {
+		t.Fatalf("put: %d %s %+v", status, msg, r)
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(r.URL, "https://i.example/"), ".webp")
+	data, _ := e.bucket.get(id + ".webp")
+	if !validID(id) || !bytes.Contains(data, []byte("ANIM")) || bytes.Contains(data, []byte("VP8L")) {
+		t.Errorf("%s: %d bytes", id, len(data))
+	}
+	if data, _ := e.bucket.get(id + ".thumb.webp"); data == nil || bytes.Contains(data, []byte("ANIM")) {
+		t.Error("the still")
+	}
+	if status, _, _ := put("write1", "party_cat", gif); status != 409 {
+		t.Errorf("the same name: %d", status)
+	}
+
+	// it is not one of the user's files, and stays through a sweep
+	if _, l := e.do(http.MethodGet, "/v1/media", "write1", "", nil); string(l.Data) != "[]" {
+		t.Errorf("list: %s", l.Data)
+	}
+	if status, _ := e.do(http.MethodDelete, "/v1/media/"+id, "write1", "", nil); status != 404 {
+		t.Errorf("deleted as a file: %d", status)
+	}
+	e.srv.sweepOnce(context.Background())
+	if len(e.bucket.objects) != basic+2 {
+		t.Fatalf("after a sweep: %d objects", len(e.bucket.objects))
+	}
+
+	// only who uploaded it deletes it, never one of the basic set
+	for _, c := range []struct{ token, name string }{{"all2", "party_cat"}, {"write1", "heart"}, {"write1", "nope"}} {
+		if status, _ := e.do(http.MethodDelete, "/v1/media/reactions/"+c.name, c.token, "", nil); status != 404 {
+			t.Errorf("%s deletes %s: %d", c.token, c.name, status)
+		}
+	}
+	if status, _ := e.do(http.MethodDelete, "/v1/media/reactions/party_cat", "write1", "", nil); status != 200 {
+		t.Errorf("delete: %d", status)
+	}
+	if len(e.bucket.objects) != basic || rows("media") != 0 || rows("reaction_images") != 1 || len(e.purger.urls) != 2 {
+		t.Errorf("after the deletion: %d objects, %d media, %d reactions, purged %v",
+			len(e.bucket.objects), rows("media"), rows("reaction_images"), e.purger.urls)
+	}
+
+	// an administrator deletes the row: the sweep deletes the files
+	if status, _, msg := put("write1", "party_cat", gif); status != 201 {
+		t.Fatalf("%d %s", status, msg)
+	}
+	if _, err := e.store.db.Exec(`DELETE FROM reaction_images WHERE name = 'party_cat'`); err != nil {
+		t.Fatal(err)
+	}
+	e.srv.sweepOnce(context.Background())
+	if len(e.bucket.objects) != basic || rows("media") != 0 {
+		t.Errorf("after the sweep: %d objects, %d rows", len(e.bucket.objects), rows("media"))
 	}
 }

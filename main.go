@@ -90,6 +90,9 @@ func serve(log *slog.Logger) error {
 	if err := s.StoreDefaultAvatar(ctx); err != nil {
 		return fmt.Errorf("the default profile picture: %w", err)
 	}
+	if err := s.StoreBasicReactions(ctx); err != nil {
+		return fmt.Errorf("the basic reactions: %w", err)
+	}
 	s.Start(ctx)
 	go s.Sweep(ctx)
 
