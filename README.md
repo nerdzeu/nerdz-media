@@ -14,6 +14,7 @@ The original is never stored: it lives in a temporary file while it is converted
 |---|---|---|
 | JPEG, HEIC, AVIF, lossy WebP | WebP, quality 90 | thumbnail |
 | PNG, GIF (animated too), lossless WebP | WebP, **lossless** | thumbnail (first frame) |
+| Profile picture (any image) | WebP, quality 85: the central square at 64, 128 and 256 px | |
 | MP4, MOV, WebM, MKV, AVI | WebM: VP9 (CRF 32) and Opus 96k | poster frame, thumbnail |
 
 - **No metadata survives.** Images: no EXIF, XMP, IPTC or ICC profile (`vips … keep=none`). The
@@ -25,6 +26,7 @@ The original is never stored: it lives in a temporary file while it is converted
   in 24 hours. All of them are in the configuration.
 - **Objects**, all immutable (`Cache-Control: public, max-age=31536000, immutable`):
   - image: `<id>.webp`, `<id>.thumb.webp`
+  - profile picture: `<id>.64.webp`, `<id>.128.webp`, `<id>.256.webp`
   - video: `<id>.webm`, `<id>.poster.webp`, `<id>.thumb.webp`
 
   The ids are 7 random letters and digits (62⁷, about 3.5 trillion).
@@ -43,6 +45,8 @@ notifications.
 | `GET /v1/media?n=20&older=<id>` | the user's files, newest first; `older` is the last id of the previous page | |
 | `GET /v1/media/<id>` | a file of the user: poll it until a video is `ready` (or `failed`) | |
 | `DELETE /v1/media/<id>` | deletes the file, its objects and their copies in the cache | |
+| `PUT /v1/media/avatar` | sets the user's profile picture: an image, sent as in `POST /v1/media` | the previous one is deleted |
+| `DELETE /v1/media/avatar` | removes it: the default one is shown | |
 | `GET /v1/media/health` | no token: the database is reachable | |
 
 A file:
@@ -57,6 +61,25 @@ A file:
   "created_at": "2026-12-21T14:00:00Z"
 }
 ```
+
+A profile picture (`url` is the largest size; `default`: the user removed theirs):
+
+```json
+{
+  "default": false, "url": "https://i.nerdz.eu/aB3xK9q.256.webp",
+  "sizes": {
+    "64": "https://i.nerdz.eu/aB3xK9q.64.webp",
+    "128": "https://i.nerdz.eu/aB3xK9q.128.webp",
+    "256": "https://i.nerdz.eu/aB3xK9q.256.webp"
+  }
+}
+```
+
+The service writes in `users.avatar` which picture a user has, and the website and nerdz-api read it: an
+id, `avatar` (removed: the default picture, `avatar.<side>.webp`, that the service puts in the bucket at
+start), or empty (never set here: the one of Gravatar). The column comes from nerdz-api
+(`db/migrations/012_avatars.sql`): run that before deploying this version. The profile pictures are not in
+the list of the user's files.
 
 Only the owner sees and deletes a file. A file of another user is `404`.
 

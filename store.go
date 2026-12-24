@@ -29,12 +29,16 @@ import (
 )
 
 //go:embed db/migrations/001_media.sql
-var migration string
+var migrationMedia string
+
+//go:embed db/migrations/002_avatars.sql
+var migrationAvatars string
 
 // Kinds and statuses of a Media.
 const (
-	KindImage = "image"
-	KindVideo = "video"
+	KindImage  = "image"
+	KindVideo  = "video"
+	KindAvatar = "avatar" // a profile picture (avatar.go): not among the files of the user
 
 	StatusProcessing = "processing"
 	StatusReady      = "ready"
@@ -72,9 +76,11 @@ func OpenStore(ctx context.Context, dsn string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(10)
 	db.SetConnMaxIdleTime(5 * time.Minute)
-	if _, err := db.ExecContext(ctx, migration); err != nil {
-		_ = db.Close()
-		return nil, err
+	for _, migration := range []string{migrationMedia, migrationAvatars} {
+		if _, err := db.ExecContext(ctx, migration); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
 	}
 	return &Store{db: db}, nil
 }
@@ -210,10 +216,35 @@ func scanMedia(row interface{ Scan(...any) error }) (*Media, error) {
 	return &m, err
 }
 
-// Get returns the file id of owner.
+// SetAvatar sets the profile picture of user, users.avatar, and returns the file it was, "" when
+// it was none of the service's: that one is marked as deleting, its objects have to go.
+func (s *Store) SetAvatar(ctx context.Context, user uint64, avatar string) (old string, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// locked: of two uploads at the same time, the second deletes the first
+	if err := tx.QueryRowContext(ctx, `SELECT avatar FROM users WHERE counter = $1 FOR UPDATE`, user).Scan(&old); err != nil {
+		return "", err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE users SET avatar = $2 WHERE counter = $1`, user, avatar); err != nil {
+		return "", err
+	}
+	if !validID(old) {
+		return "", tx.Commit()
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE media SET status = $2 WHERE id = $1`, old, StatusDeleting); err != nil {
+		return "", err
+	}
+	return old, tx.Commit()
+}
+
+// Get returns the file id of owner. The profile pictures are not files of the user, here and in
+// List: they are replaced and removed as such.
 func (s *Store) Get(ctx context.Context, owner uint64, id string) (*Media, error) {
 	return scanMedia(s.db.QueryRowContext(ctx,
-		`SELECT `+mediaColumns+` FROM media WHERE id = $1 AND owner = $2 AND status <> $3`, id, owner, StatusDeleting))
+		`SELECT `+mediaColumns+` FROM media WHERE id = $1 AND owner = $2 AND status <> $3 AND kind <> 'avatar'`, id, owner, StatusDeleting))
 }
 
 // List returns the files of owner, the newest first: at most limit, older than the file
@@ -222,10 +253,10 @@ func (s *Store) List(ctx context.Context, owner uint64, older string, limit int)
 	var rows *sql.Rows
 	var err error
 	if older == "" {
-		rows, err = s.db.QueryContext(ctx, `SELECT `+mediaColumns+` FROM media WHERE owner = $1 AND status <> $3
+		rows, err = s.db.QueryContext(ctx, `SELECT `+mediaColumns+` FROM media WHERE owner = $1 AND status <> $3 AND kind <> 'avatar'
 			ORDER BY created_at DESC, id DESC LIMIT $2`, owner, limit, StatusDeleting)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `SELECT `+mediaColumns+` FROM media m WHERE owner = $1 AND status <> $4
+		rows, err = s.db.QueryContext(ctx, `SELECT `+mediaColumns+` FROM media m WHERE owner = $1 AND status <> $4 AND kind <> 'avatar'
 			AND (created_at, id) < (SELECT created_at, id FROM media WHERE id = $2 AND owner = $1)
 			ORDER BY created_at DESC, id DESC LIMIT $3`, owner, older, limit, StatusDeleting)
 	}

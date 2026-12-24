@@ -37,7 +37,7 @@ for _ in $(seq 60); do
 done
 sleep 2 # pg_isready answers during the init too
 docker exec -i "$id-pg" psql -q -v ON_ERROR_STOP=1 -U postgres -d nerdz <<'SQL'
-CREATE TABLE users (counter bigint PRIMARY KEY);
+CREATE TABLE users (counter bigint PRIMARY KEY, avatar varchar(16) NOT NULL DEFAULT '');
 CREATE TABLE oauth2_clients (id bigint PRIMARY KEY);
 CREATE TABLE oauth2_access (id bigserial PRIMARY KEY, client_id bigint NOT NULL, access_token text NOT NULL,
     created_at timestamp without time zone DEFAULT timezone('utc'::text, now()) NOT NULL,
@@ -107,6 +107,16 @@ done
 grep -q 45.4642 "$tmp/gw/nerdz-media/$vid.webm" && fail "video: the location is still in the file"
 echo ok
 
+step "profile picture: set, remove"
+r=$(curl -s -X PUT -H "Authorization: Bearer ci-token" --data-binary "@$tmp/files/photo.jpg" "$api/avatar")
+url=$(jq -r '.data.sizes["64"]' <<< "$r")
+[[ $url == https://i.example/*.64.webp ]] || fail "avatar: $r"
+stored "${url##*/}" || fail "avatar: ${url##*/} not in the bucket"
+r=$(curl -s -X DELETE -H "Authorization: Bearer ci-token" "$api/avatar")
+[[ $(jq -r .data.url <<< "$r") == https://i.example/avatar.256.webp ]] || fail "avatar removed: $r"
+stored "${url##*/}" && fail "avatar removed: ${url##*/} still in the bucket"
+echo ok
+
 step "list, delete"
 r=$(curl -s -H "Authorization: Bearer ci-token" "$api")
 [[ $(jq -r '.data | map(.id) | join(" ")' <<< "$r") == "$vid $img" ]] || fail "list: $r"
@@ -114,7 +124,7 @@ for m in "$img" "$vid"; do
     r=$(curl -s -X DELETE -H "Authorization: Bearer ci-token" "$api/$m")
     [[ $(jq -r .status <<< "$r") == 200 ]] || fail "delete: $r"
 done
-# versitygw keeps its own files there, hidden
-[[ -z $(ls "$tmp/gw/nerdz-media") ]] || fail "delete: left in the bucket: $(ls "$tmp/gw/nerdz-media")"
+# versitygw keeps its own files there, hidden; the default profile picture stays
+[[ $(cd "$tmp/gw/nerdz-media" && echo *) == "avatar.128.webp avatar.256.webp avatar.64.webp" ]] || fail "delete: left in the bucket: $(ls "$tmp/gw/nerdz-media")"
 [[ $(curl -s -o /dev/null -w '%{http_code}' "$api") == 401 ]] || fail "no token: not 401"
 echo ok

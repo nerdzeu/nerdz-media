@@ -109,7 +109,7 @@ func setup(t *testing.T, change func(*Config)) *env {
 	}
 	// the tables of nerdz the service reads, as much of them as it reads
 	if _, err := store.db.Exec(`
-		CREATE TABLE IF NOT EXISTS users (counter bigint PRIMARY KEY);
+		CREATE TABLE IF NOT EXISTS users (counter bigint PRIMARY KEY, avatar varchar(16) NOT NULL DEFAULT '');
 		CREATE TABLE IF NOT EXISTS oauth2_clients (id bigint PRIMARY KEY);
 		CREATE TABLE IF NOT EXISTS oauth2_access (
 			id bigserial PRIMARY KEY, client_id bigint NOT NULL, access_token text NOT NULL,
@@ -456,6 +456,124 @@ func TestImages(t *testing.T) {
 	}
 	if status, _ := e.get("write1", m.ID); status != 404 {
 		t.Errorf("get after delete: %d", status)
+	}
+}
+
+// putAvatar sends the picture as the body of the request.
+func (e *env) putAvatar(token string, file []byte) (int, *AvatarJSON, string) {
+	e.t.Helper()
+	status, r := e.do(http.MethodPut, "/v1/media/avatar", token, "application/octet-stream", bytes.NewReader(file))
+	var a AvatarJSON
+	if r.Success {
+		if err := json.Unmarshal(r.Data, &a); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	return status, &a, r.Message
+}
+
+// avatarOf is users.avatar, that the website and nerdz-api read.
+func (e *env) avatarOf(user int) string {
+	e.t.Helper()
+	var a string
+	if err := e.store.db.QueryRow(`SELECT avatar FROM users WHERE counter = $1`, user).Scan(&a); err != nil {
+		e.t.Fatal(err)
+	}
+	return a
+}
+
+func TestAvatar(t *testing.T) {
+	e := setup(t, nil)
+	if err := e.srv.StoreDefaultAvatar(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// refused: nothing changes
+	if status, _, _ := e.putAvatar("read1", photo(t, 64, 64)); status != 403 {
+		t.Errorf("media:read: %d", status)
+	}
+	if status, _, _ := e.putAvatar("write1", []byte("<svg/>")); status != 415 {
+		t.Errorf("svg: %d", status)
+	}
+	if status, _, _ := e.putAvatar("write1", clip(t, 1)); status != 415 {
+		t.Errorf("video: %d", status)
+	}
+	if status, _, _ := e.putAvatar("write1", []byte{0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4, 5, 6}); status != 422 {
+		t.Errorf("broken: %d", status)
+	}
+	if a := e.avatarOf(1); a != "" {
+		t.Fatalf("refused, but users.avatar is %q", a)
+	}
+
+	// a large photo and a tiny one: every size, square, lossy, no metadata
+	var previous string
+	for _, src := range [][]byte{photo(t, 1200, 700), photo(t, 40, 30)} {
+		status, a, msg := e.putAvatar("write1", src)
+		if status != 200 || a.Default {
+			t.Fatalf("put: %d %s %+v", status, msg, a)
+		}
+		id := e.avatarOf(1)
+		if !validID(id) || a.URL != "https://i.example/"+id+".256.webp" || a.Sizes[64] != "https://i.example/"+id+".64.webp" {
+			t.Fatalf("users.avatar %q, answer %+v", id, a)
+		}
+		for _, side := range avatarSides {
+			data, ct := e.bucket.get(avatarKey(id, side))
+			if ct != "image/webp" || bytes.Contains(data, []byte("VP8L")) || bytes.Contains(data, []byte("Exif")) {
+				t.Errorf("%d: stored %q, %d bytes", side, ct, len(data))
+			}
+			if h := header(t, data); !strings.Contains(h, fmt.Sprintf("width: %d\n", side)) || !strings.Contains(h, fmt.Sprintf("height: %d\n", side)) {
+				t.Errorf("%d: %s", side, h)
+			}
+		}
+		// the previous one is gone, from the bucket and from the cache
+		if previous != "" {
+			if data, _ := e.bucket.get(avatarKey(previous, 256)); data != nil {
+				t.Error("the previous picture is still in the bucket")
+			}
+			if len(e.purger.urls) != len(avatarSides) {
+				t.Errorf("purged %v", e.purger.urls)
+			}
+		}
+		previous = id
+	}
+
+	// it is not one of the user's files
+	if _, r := e.do(http.MethodGet, "/v1/media", "write1", "", nil); string(r.Data) != "[]" {
+		t.Errorf("list: %s", r.Data)
+	}
+	if status, _ := e.do(http.MethodDelete, "/v1/media/"+previous, "write1", "", nil); status != 404 {
+		t.Errorf("deleted as a file: %d", status)
+	}
+
+	// removed: the default one, that is there; twice is fine
+	for range 2 {
+		status, r := e.do(http.MethodDelete, "/v1/media/avatar", "write1", "", nil)
+		var a AvatarJSON
+		_ = json.Unmarshal(r.Data, &a)
+		if status != 200 || !a.Default || a.Sizes[128] != "https://i.example/avatar.128.webp" || e.avatarOf(1) != defaultAvatar {
+			t.Fatalf("delete: %d %+v, users.avatar %q", status, a, e.avatarOf(1))
+		}
+	}
+	for _, side := range avatarSides {
+		data, _ := e.bucket.get(avatarKey(defaultAvatar, side))
+		if h := header(t, data); !strings.Contains(h, fmt.Sprintf("width: %d\n", side)) {
+			t.Errorf("default %d: %s", side, h)
+		}
+	}
+	if len(e.bucket.objects) != len(avatarSides) {
+		t.Errorf("left in the bucket: %d objects", len(e.bucket.objects))
+	}
+
+	// the user is deleted: the sweep deletes the picture
+	if status, _, msg := e.putAvatar("all2", photo(t, 64, 64)); status != 200 {
+		t.Fatalf("%d %s", status, msg)
+	}
+	if _, err := e.store.db.Exec(`DELETE FROM users WHERE counter = 2`); err != nil {
+		t.Fatal(err)
+	}
+	e.srv.sweepOnce(context.Background())
+	if len(e.bucket.objects) != len(avatarSides) {
+		t.Errorf("after the sweep: %d objects", len(e.bucket.objects))
 	}
 }
 

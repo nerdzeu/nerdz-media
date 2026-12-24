@@ -68,9 +68,10 @@ type Config struct {
 	MaxVideoSecs   int   // the longest video
 	ThumbSide      int   // the thumbnails fit this square
 
-	ImageQuality int // WebP quality of the photos; the lossless sources stay lossless
-	VideoCRF     int // VP9 constant quality (lower: better and larger)
-	VideoThreads int // threads of an ffmpeg encode
+	ImageQuality  int // WebP quality of the photos; the lossless sources stay lossless
+	AvatarQuality int // WebP quality of the profile pictures
+	VideoCRF      int // VP9 constant quality (lower: better and larger)
+	VideoThreads  int // threads of an ffmpeg encode
 
 	ImageWorkers int // images processed at the same time
 	VideoWorkers int // videos encoded at the same time
@@ -103,6 +104,7 @@ func defaultConfig() Config {
 		MaxVideoSecs:   60,
 		ThumbSide:      400,
 		ImageQuality:   90,
+		AvatarQuality:  85,
 		VideoCRF:       32,
 		VideoThreads:   4,
 		ImageWorkers:   2,
@@ -156,6 +158,9 @@ func (c *Config) validate() error {
 	}
 	if c.ImageQuality < 1 || c.ImageQuality > 100 {
 		errs = append(errs, errors.New("ImageQuality is between 1 and 100"))
+	}
+	if c.AvatarQuality < 1 || c.AvatarQuality > 100 {
+		errs = append(errs, errors.New("AvatarQuality is between 1 and 100"))
 	}
 	if c.VideoCRF < 0 || c.VideoCRF > 63 {
 		errs = append(errs, errors.New("VideoCRF is between 0 and 63"))

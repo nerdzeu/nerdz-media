@@ -54,7 +54,7 @@ func TestID(t *testing.T) {
 		}
 		seen[id] = true
 	}
-	for _, id := range []string{"", "abc", "abcdefgh", "abc-def", "abc/def", "../abcd", "abcdéf"} {
+	for _, id := range []string{"", "abc", "abcdefgh", "abc-def", "abc/def", defaultAvatar, "../abcd", "abcdéf"} {
 		if validID(id) {
 			t.Errorf("%q: valid", id)
 		}

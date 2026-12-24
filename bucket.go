@@ -81,8 +81,15 @@ func mainKey(id, kind string) string {
 func posterKey(id string) string { return id + ".poster.webp" }
 func thumbKey(id string) string  { return id + ".thumb.webp" }
 
-// keys returns every object of a file.
+// keys returns every object of a file. A profile picture has one for each of avatarSides.
 func keys(id, kind string) []string {
+	if kind == KindAvatar {
+		var k []string
+		for _, side := range avatarSides {
+			k = append(k, avatarKey(id, side))
+		}
+		return k
+	}
 	k := []string{mainKey(id, kind), thumbKey(id)}
 	if kind == KindVideo {
 		k = append(k, posterKey(id))
