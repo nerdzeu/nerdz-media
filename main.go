@@ -87,6 +87,9 @@ func serve(log *slog.Logger) error {
 		return err
 	}
 	s := NewServer(cfg, store, bucket, NewPurger(cfg), log)
+	if err := s.StoreDefaultAvatar(ctx); err != nil {
+		return fmt.Errorf("the default profile picture: %w", err)
+	}
 	s.Start(ctx)
 	go s.Sweep(ctx)
 

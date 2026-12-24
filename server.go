@@ -77,6 +77,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/media", s.auth(ScopeRead, s.list))
 	mux.HandleFunc("GET /v1/media/{id}", s.auth(ScopeRead, s.get))
 	mux.HandleFunc("DELETE /v1/media/{id}", s.auth(ScopeWrite, s.delete))
+	mux.HandleFunc("PUT /v1/media/avatar", s.auth(ScopeWrite, s.putAvatar))
+	mux.HandleFunc("DELETE /v1/media/avatar", s.auth(ScopeWrite, s.deleteAvatar))
 	mux.HandleFunc("GET /v1/media/health", s.health)
 	return cors(mux)
 }
@@ -86,7 +88,7 @@ func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Access-Control-Allow-Origin", "*")
-		h.Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+		h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 		h.Set("Access-Control-Max-Age", "86400")
 		if r.Method == http.MethodOptions {
@@ -295,35 +297,78 @@ func (s *Server) remove(ctx context.Context, m *Media) error {
 	return s.store.Delete(ctx, m.ID)
 }
 
-// upload stores the file of the request: the body itself, or the part "file" of a
-// multipart/form-data body. An image is processed at once (201, ready); a video is queued
-// (202, processing): GET /v1/media/{id} says when it is ready.
-func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
-	t := tokenOf(r)
-	files, bytes, err := s.store.Usage(r.Context(), t.User)
+// received is an upload, saved and recognized: dir is its temporary directory, the caller's to remove.
+type received struct {
+	dir, path string
+	size      int64
+	src       Source
+}
+
+// receive saves the file of the request, the body itself or the part "file" of a
+// multipart/form-data body, when the daily limits of owner and limit, its largest size, allow it.
+func (s *Server) receive(w http.ResponseWriter, r *http.Request, owner uint64, limit int64) (up *received, err error) {
+	files, bytes, err := s.store.Usage(r.Context(), owner)
 	if err != nil {
-		s.fail(w, r, err)
-		return
+		return nil, err
 	}
+	overLimit := userErr(http.StatusTooManyRequests, "daily limit reached: %d files or %d MB in 24 hours",
+		s.cfg.DailyUploads, s.cfg.DailyBytes>>20)
 	if files >= s.cfg.DailyUploads || bytes >= s.cfg.DailyBytes {
-		writeError(w, http.StatusTooManyRequests, fmt.Sprintf("daily limit reached: %d files or %d MB in 24 hours",
-			s.cfg.DailyUploads, s.cfg.DailyBytes>>20))
-		return
+		return nil, overLimit
 	}
 
-	limit := max(s.cfg.MaxImageBytes, s.cfg.MaxVideoBytes)
 	r.Body = http.MaxBytesReader(w, r.Body, limit+64<<10) // and the multipart headers
 	body, err := uploadBody(r)
 	if err != nil {
-		s.fail(w, r, err)
-		return
+		return nil, err
 	}
 
-	dir, err := os.MkdirTemp(s.cfg.TempDir, "upload-")
+	up = &received{}
+	if up.dir, err = os.MkdirTemp(s.cfg.TempDir, "upload-"); err != nil {
+		return nil, err
+	}
+	defer func(dir string) {
+		if err != nil {
+			_ = os.RemoveAll(dir)
+		}
+	}(up.dir)
+
+	up.path = up.dir + "/upload"
+	size, head, err := saveUpload(up.path, body, limit)
+	if err != nil {
+		return nil, err
+	}
+	if size == 0 {
+		return nil, userErr(http.StatusBadRequest, "empty file")
+	}
+	up.size = size
+	var ok bool
+	if up.src, ok = Sniff(head); !ok {
+		return nil, userErr(http.StatusUnsupportedMediaType,
+			"unsupported format: images are JPEG, PNG, GIF, WebP, HEIC or AVIF; videos are MP4, MOV, WebM, MKV or AVI")
+	}
+	switch {
+	case up.src.Kind == KindImage && size > s.cfg.MaxImageBytes:
+		return nil, userErr(http.StatusRequestEntityTooLarge, "the image is too large: at most %d MB", s.cfg.MaxImageBytes>>20)
+	case up.src.Kind == KindVideo && size > s.cfg.MaxVideoBytes:
+		return nil, userErr(http.StatusRequestEntityTooLarge, "the video is too large: at most %d MB", s.cfg.MaxVideoBytes>>20)
+	}
+	if files+1 > s.cfg.DailyUploads || bytes+size > s.cfg.DailyBytes {
+		return nil, overLimit
+	}
+	return up, nil
+}
+
+// upload stores the file of the request. An image is processed at once (201, ready); a video is
+// queued (202, processing): GET /v1/media/{id} says when it is ready.
+func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
+	t := tokenOf(r)
+	up, err := s.receive(w, r, t.User, max(s.cfg.MaxImageBytes, s.cfg.MaxVideoBytes))
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
+	dir, path, src := up.dir, up.path, up.src
 	keep := false // a queued video keeps its directory: the worker removes it
 	defer func() {
 		if !keep {
@@ -331,37 +376,7 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	path := dir + "/upload"
-	size, head, err := saveUpload(path, body, limit)
-	if err != nil {
-		s.fail(w, r, err)
-		return
-	}
-	if size == 0 {
-		writeError(w, http.StatusBadRequest, "empty file")
-		return
-	}
-	src, ok := Sniff(head)
-	if !ok {
-		writeError(w, http.StatusUnsupportedMediaType,
-			"unsupported format: images are JPEG, PNG, GIF, WebP, HEIC or AVIF; videos are MP4, MOV, WebM, MKV or AVI")
-		return
-	}
-	switch {
-	case src.Kind == KindImage && size > s.cfg.MaxImageBytes:
-		writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("the image is too large: at most %d MB", s.cfg.MaxImageBytes>>20))
-		return
-	case src.Kind == KindVideo && size > s.cfg.MaxVideoBytes:
-		writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("the video is too large: at most %d MB", s.cfg.MaxVideoBytes>>20))
-		return
-	}
-	if files+1 > s.cfg.DailyUploads || bytes+size > s.cfg.DailyBytes {
-		writeError(w, http.StatusTooManyRequests, fmt.Sprintf("daily limit reached: %d files or %d MB in 24 hours",
-			s.cfg.DailyUploads, s.cfg.DailyBytes>>20))
-		return
-	}
-
-	m := &Media{Owner: t.User, Kind: src.Kind, UploadSize: size}
+	m := &Media{Owner: t.User, Kind: src.Kind, UploadSize: up.size}
 	if src.Kind == KindVideo {
 		info, err := s.proc.ProbeVideo(r.Context(), path)
 		if err != nil {

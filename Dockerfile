@@ -6,6 +6,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY *.go ./
 COPY db db
+COPY avatar avatar
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local
 RUN go build -trimpath -ldflags "-s -w" -o /nerdz-media .
 
