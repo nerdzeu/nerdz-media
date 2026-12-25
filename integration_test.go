@@ -121,7 +121,7 @@ func setup(t *testing.T, change func(*Config)) *env {
 		-- user 2 has too few comments to upload reactions
 		CREATE OR REPLACE FUNCTION reaction_upload_missing(me bigint) RETURNS bigint LANGUAGE sql AS
 			'SELECT CASE me WHEN 2 THEN 7 ELSE 0 END::bigint';
-		TRUNCATE media, users, oauth2_clients, oauth2_access, reaction_images;
+		TRUNCATE media, media_uploads, users, oauth2_clients, oauth2_access, reaction_images;
 		INSERT INTO reaction_images VALUES ('heart', 'reaction-heart', NULL, 96, 96);
 		INSERT INTO users VALUES (1), (2);
 		INSERT INTO oauth2_clients VALUES (1);
@@ -703,6 +703,33 @@ func TestQuotaAndSweep(t *testing.T) {
 	_ = e.store.db.QueryRow(`SELECT count(*) FROM media`).Scan(&n)
 	if n != 0 {
 		t.Errorf("%d rows left", n)
+	}
+}
+
+// The daily limit counts the deleted files, and the parallel uploads.
+func TestQuotaDeletedAndParallel(t *testing.T) {
+	e := setup(t, func(c *Config) { c.DailyUploads = 3 })
+	status, m, msg := e.upload("write1", photo(t, 16, 16))
+	if status != 201 {
+		t.Fatalf("%d %s", status, msg)
+	}
+	if status, _ := e.do(http.MethodDelete, "/v1/media/"+m.ID, "write1", "", nil); status != 200 {
+		t.Fatal(status)
+	}
+	file := photo(t, 16, 16)
+	got := make(chan int, 6)
+	for range cap(got) {
+		go func() {
+			status, _ := e.do(http.MethodPost, "/v1/media", "write1", "application/octet-stream", bytes.NewReader(file))
+			got <- status
+		}()
+	}
+	count := map[int]int{}
+	for range cap(got) {
+		count[<-got]++
+	}
+	if count[201] != 2 || count[429] != 4 {
+		t.Errorf("after 1 of 3 uploads, deleted, 6 parallel ones answered %v: want 2 created and 4 refused", count)
 	}
 }
 

@@ -299,6 +299,26 @@ func (s *Server) remove(ctx context.Context, m *Media) error {
 	return s.store.Delete(ctx, m.ID)
 }
 
+// userVideos are the videos of one user that wait or are processed at once: the queue is of everybody.
+const userVideos = 5
+
+func (s *Server) overLimit() error {
+	return userErr(http.StatusTooManyRequests, "daily limit reached: %d files or %d MB in 24 hours",
+		s.cfg.DailyUploads, s.cfg.DailyBytes>>20)
+}
+
+// create creates the row of m, when the limits of its owner allow it.
+func (s *Server) create(ctx context.Context, m *Media) error {
+	err := s.store.Create(ctx, m, Limits{Files: s.cfg.DailyUploads, Bytes: s.cfg.DailyBytes, Videos: userVideos})
+	switch {
+	case errors.Is(err, errOverLimit):
+		return s.overLimit()
+	case errors.Is(err, errTooManyVideos):
+		return userErr(http.StatusTooManyRequests, "%d of your videos are being processed: wait for one to finish", userVideos)
+	}
+	return err
+}
+
 // received is an upload, saved and recognized: dir is its temporary directory, the caller's to remove.
 type received struct {
 	dir, path string
@@ -313,10 +333,9 @@ func (s *Server) receive(w http.ResponseWriter, r *http.Request, owner uint64, l
 	if err != nil {
 		return nil, err
 	}
-	overLimit := userErr(http.StatusTooManyRequests, "daily limit reached: %d files or %d MB in 24 hours",
-		s.cfg.DailyUploads, s.cfg.DailyBytes>>20)
+	// before receiving it; create checks again, with its size and the parallel uploads
 	if files >= s.cfg.DailyUploads || bytes >= s.cfg.DailyBytes {
-		return nil, overLimit
+		return nil, s.overLimit()
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, limit+64<<10) // and the multipart headers
@@ -356,7 +375,7 @@ func (s *Server) receive(w http.ResponseWriter, r *http.Request, owner uint64, l
 		return nil, userErr(http.StatusRequestEntityTooLarge, "the video is too large: at most %d MB", s.cfg.MaxVideoBytes>>20)
 	}
 	if files+1 > s.cfg.DailyUploads || bytes+size > s.cfg.DailyBytes {
-		return nil, overLimit
+		return nil, s.overLimit()
 	}
 	return up, nil
 }
@@ -386,7 +405,7 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		m.Width, m.Height, m.Duration = info.Width, info.Height, info.Duration
-		if err := s.store.Create(r.Context(), m); err != nil {
+		if err := s.create(r.Context(), m); err != nil {
 			s.fail(w, r, err)
 			return
 		}
@@ -395,7 +414,7 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 			keep = true
 			writeJSON(w, http.StatusAccepted, s.toJSON(m), "processing")
 		default:
-			_ = s.store.Delete(context.WithoutCancel(r.Context()), m.ID)
+			_ = s.store.Refuse(context.WithoutCancel(r.Context()), m.ID)
 			w.Header().Set("Retry-After", "120")
 			writeError(w, http.StatusServiceUnavailable, "too many videos are being processed: try again in a few minutes")
 		}
@@ -414,7 +433,7 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	if err := s.store.Create(r.Context(), m); err != nil {
+	if err := s.create(r.Context(), m); err != nil {
 		s.fail(w, r, err)
 		return
 	}
@@ -590,11 +609,19 @@ func (s *Server) sweepOnce(ctx context.Context) {
 			s.log.Error("sweep: delete", "id", m.ID, "err", err)
 		}
 	}
-	n, err := s.store.DeleteFailedBefore(ctx, time.Now().Add(-24*time.Hour))
+	failed, err := s.store.FailedBefore(ctx, time.Now().Add(-24*time.Hour), 500)
 	if err != nil && ctx.Err() == nil {
 		s.log.Error("sweep: failed uploads", "err", err)
 	}
-	if n > 0 || len(leftovers) > 0 {
-		s.log.Info("sweep", "deleted", len(leftovers), "failed", n)
+	for _, m := range failed {
+		if err := s.remove(ctx, m); err != nil {
+			s.log.Error("sweep: delete", "id", m.ID, "err", err)
+		}
+	}
+	if err := s.store.DeleteOldUploads(ctx); err != nil && ctx.Err() == nil {
+		s.log.Error("sweep: uploads", "err", err)
+	}
+	if len(failed) > 0 || len(leftovers) > 0 {
+		s.log.Info("sweep", "deleted", len(leftovers), "failed", len(failed))
 	}
 }

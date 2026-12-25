@@ -24,8 +24,6 @@ import (
 	"errors"
 	"strings"
 	"time"
-
-	"github.com/lib/pq"
 )
 
 //go:embed db/migrations/001_media.sql
@@ -36,6 +34,9 @@ var migrationAvatars string
 
 //go:embed db/migrations/003_reactions.sql
 var migrationReactions string
+
+//go:embed db/migrations/004_uploads.sql
+var migrationUploads string
 
 // Kinds and statuses of a Media.
 const (
@@ -80,7 +81,7 @@ func OpenStore(ctx context.Context, dsn string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(10)
 	db.SetConnMaxIdleTime(5 * time.Minute)
-	for _, migration := range []string{migrationMedia, migrationAvatars, migrationReactions} {
+	for _, migration := range []string{migrationMedia, migrationAvatars, migrationReactions, migrationUploads} {
 		if _, err := db.ExecContext(ctx, migration); err != nil {
 			_ = db.Close()
 			return nil, err
@@ -160,32 +161,89 @@ func fullScopes(scope string) []string {
 	return ret
 }
 
-// Usage returns the files uploaded by owner in the last 24 hours, and their bytes.
+// Limits are what a user can upload in 24 hours, and the videos that wait or are processed at once.
+type Limits struct {
+	Files  int
+	Bytes  int64
+	Videos int
+}
+
+var (
+	errOverLimit     = errors.New("daily limit reached")
+	errTooManyVideos = errors.New("too many videos of the user are being processed")
+)
+
+// Usage returns the files uploaded by owner in the last 24 hours, and their bytes: the deleted ones too.
 func (s *Store) Usage(ctx context.Context, owner uint64) (files int, bytes int64, err error) {
-	err = s.db.QueryRowContext(ctx, `
-		SELECT count(*), coalesce(sum(upload_size), 0) FROM media
+	return usage(ctx, s.db, owner)
+}
+
+func usage(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, owner uint64) (files int, bytes int64, err error) {
+	err = q.QueryRowContext(ctx, `
+		SELECT count(*), coalesce(sum(size), 0) FROM media_uploads
 		WHERE owner = $1 AND created_at > timezone('utc', now()) - INTERVAL '1 day'`, owner).Scan(&files, &bytes)
 	return
 }
 
-// Create inserts m, processing, with a new random id. It returns the id.
-func (s *Store) Create(ctx context.Context, m *Media) error {
-	for range 5 {
-		m.ID = newID()
-		err := s.db.QueryRowContext(ctx, `
-			INSERT INTO media (id, owner, kind, status, upload_size, width, height, duration)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING created_at`,
-			m.ID, m.Owner, m.Kind, StatusProcessing, m.UploadSize, m.Width, m.Height, m.Duration).Scan(&m.CreatedAt)
-		var pqErr *pq.Error
-		if errors.As(err, &pqErr) && pqErr.Code == "23505" { // unique_violation: the id is taken
-			continue
-		}
-		if err == nil {
-			m.Status = StatusProcessing
-		}
+// Create inserts m, processing, with a new random id, when the limits of its owner allow it:
+// otherwise it returns errOverLimit or errTooManyVideos.
+func (s *Store) Create(ctx context.Context, m *Media, limits Limits) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }()
+	// one upload of a user at a time from here: the parallel ones count each other
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('nerdz-media-' || $1::bigint, 0))`, m.Owner); err != nil {
+		return err
+	}
+	files, bytes, err := usage(ctx, tx, m.Owner)
+	if err != nil {
+		return err
+	}
+	if files+1 > limits.Files || bytes+m.UploadSize > limits.Bytes {
+		return errOverLimit
+	}
+	if m.Kind == KindVideo {
+		var videos int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM media WHERE owner = $1 AND kind = $2 AND status = $3`,
+			m.Owner, KindVideo, StatusProcessing).Scan(&videos); err != nil {
+			return err
+		}
+		if videos >= limits.Videos {
+			return errTooManyVideos
+		}
+	}
+	for range 5 {
+		m.ID = newID()
+		err := tx.QueryRowContext(ctx, `
+			INSERT INTO media (id, owner, kind, status, upload_size, width, height, duration)
+			SELECT $1::text, $2::bigint, $3::text, $4::text, $5::bigint, $6::integer, $7::integer, $8::double precision
+			WHERE NOT EXISTS (SELECT 1 FROM media_uploads WHERE media = $1::text)
+			ON CONFLICT DO NOTHING RETURNING created_at`,
+			m.ID, m.Owner, m.Kind, StatusProcessing, m.UploadSize, m.Width, m.Height, m.Duration).Scan(&m.CreatedAt)
+		if errors.Is(err, sql.ErrNoRows) { // the id is taken
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO media_uploads (media, owner, size) VALUES ($1, $2, $3)`,
+			m.ID, m.Owner, m.UploadSize); err != nil {
+			return err
+		}
+		m.Status = StatusProcessing
+		return tx.Commit()
+	}
 	return errors.New("no free id after 5 attempts")
+}
+
+// Refuse deletes a file just created, as if it had not been uploaded: it does not count in the limits.
+func (s *Store) Refuse(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `WITH m AS (DELETE FROM media WHERE id = $1) DELETE FROM media_uploads WHERE media = $1`, id)
+	return err
 }
 
 // Ready marks the file as stored. It returns false when the file is no longer processing:
@@ -307,10 +365,26 @@ func (s *Store) FailInterrupted(ctx context.Context) (int64, error) {
 // exists, the ones whose deletion did not complete, and the reactions no longer listed (an
 // administrator deleted them from reaction_images).
 func (s *Store) Leftovers(ctx context.Context, limit int) ([]*Media, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+mediaColumns+` FROM media m
+	return s.query(ctx, `SELECT `+mediaColumns+` FROM media m
 		WHERE status = $2 OR NOT EXISTS (SELECT 1 FROM users u WHERE u.counter = m.owner)
 			OR (kind = 'reaction' AND status = 'ready' AND NOT EXISTS (SELECT 1 FROM reaction_images r WHERE r.media = m.id))
 		LIMIT $1`, limit, StatusDeleting)
+}
+
+// DeleteOldUploads deletes the uploads that no longer count in the daily limits.
+func (s *Store) DeleteOldUploads(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM media_uploads WHERE created_at < timezone('utc', now()) - INTERVAL '2 days'`)
+	return err
+}
+
+// FailedBefore returns the uploads that failed before t: a crash may have left something of them
+// in the bucket.
+func (s *Store) FailedBefore(ctx context.Context, t time.Time, limit int) ([]*Media, error) {
+	return s.query(ctx, `SELECT `+mediaColumns+` FROM media WHERE status = $1 AND created_at < $2 LIMIT $3`, StatusFailed, t.UTC(), limit)
+}
+
+func (s *Store) query(ctx context.Context, query string, args ...any) ([]*Media, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -324,14 +398,4 @@ func (s *Store) Leftovers(ctx context.Context, limit int) ([]*Media, error) {
 		ret = append(ret, m)
 	}
 	return ret, rows.Err()
-}
-
-// DeleteFailedBefore deletes the rows of the uploads that failed before t: nothing of them
-// is in the bucket.
-func (s *Store) DeleteFailedBefore(ctx context.Context, t time.Time) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM media WHERE status = $1 AND created_at < $2`, StatusFailed, t.UTC())
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
 }

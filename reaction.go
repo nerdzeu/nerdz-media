@@ -121,7 +121,7 @@ func (s *Server) putReaction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m := &Media{Owner: t.User, Kind: KindReaction, UploadSize: up.size}
-	if err := s.store.Create(r.Context(), m); err != nil {
+	if err := s.create(r.Context(), m); err != nil {
 		s.fail(w, r, err)
 		return
 	}
