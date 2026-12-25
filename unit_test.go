@@ -141,3 +141,10 @@ func TestConfig(t *testing.T) {
 		}
 	}
 }
+
+// the same value as in nerdz-api (TestHashToken) and in the website
+func TestHashToken(t *testing.T) {
+	if got := hashToken("abc"); got != "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
+		t.Errorf("got %s", got)
+	}
+}

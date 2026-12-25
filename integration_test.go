@@ -128,6 +128,7 @@ func setup(t *testing.T, change func(*Config)) *env {
 		INSERT INTO oauth2_access (client_id, access_token, expires_in, scope, user_id) VALUES
 			(1, 'write1', 3600, 'media:write', 1),
 			(1, 'read1', 3600, 'media:read', 1),
+			(1, 'sha256:' || encode(sha256('hashed1'), 'hex'), 3600, 'media:read', 1),
 			(1, 'all2', 3600, 'media:read,write profile:read', 2),
 			(1, 'stream1', 3600, 'notifications:read', 1),
 			(1, 'expired1', 1, 'media:write', 1);
@@ -336,6 +337,8 @@ func TestAuth(t *testing.T) {
 		{http.MethodPost, "read1", 403},
 		{http.MethodGet, "read1", 200},
 		{http.MethodGet, "write1", 200}, // write grants read
+		{http.MethodGet, "hashed1", 200},
+		{http.MethodGet, hashToken("hashed1"), 401}, // who reads the database can't use it
 	} {
 		if got, r := e.do(c.method, "/v1/media", c.token, "", nil); got != c.want {
 			t.Errorf("%s with %q: got %d (%s), want %d", c.method, c.token, got, r.Message, c.want)

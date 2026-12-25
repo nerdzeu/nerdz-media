@@ -19,8 +19,10 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	_ "embed"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"time"
@@ -120,10 +122,27 @@ func (t *Token) Grants(scope string) bool {
 	return scope == ScopeRead && t.Grants(ScopeWrite)
 }
 
+// hashedToken marks a hashed token in the database
+const hashedToken = "sha256:"
+
+// hashToken returns what the database keeps of an access token: nerdz-api (HashToken) and the
+// website write it.
+func hashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hashedToken + hex.EncodeToString(sum[:])
+}
+
 // TokenByAccess returns the token, when it exists, it is not expired and its user exists.
 // It is the check of nerdz-api (OAuth2Storage.LoadAccess): the website issues its own tokens
-// by inserting them in oauth2_access, and the API finds them there.
+// by inserting them in oauth2_access, and the API finds them there. Until the migration 017 of
+// nerdz-api hashes them, the tokens issued before are stored as they are; a hash that a client
+// sends as if it were a token finds nothing.
 func (s *Store) TokenByAccess(ctx context.Context, access string) (*Token, error) {
+	hash := hashToken(access)
+	plain := access
+	if strings.HasPrefix(access, hashedToken) {
+		plain = hash
+	}
 	var t Token
 	var scope string
 	err := s.db.QueryRowContext(ctx, `
@@ -131,8 +150,8 @@ func (s *Store) TokenByAccess(ctx context.Context, access string) (*Token, error
 		FROM oauth2_access a
 		JOIN oauth2_clients c ON c.id = a.client_id
 		JOIN users u ON u.counter = a.user_id
-		WHERE a.access_token = $1
-		AND a.created_at + a.expires_in * INTERVAL '1 second' > timezone('utc', now())`, access).Scan(&t.User, &scope)
+		WHERE a.access_token IN ($1, $2)
+		AND a.created_at + a.expires_in * INTERVAL '1 second' > timezone('utc', now())`, hash, plain).Scan(&t.User, &scope)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errNotFound
 	}
