@@ -1,1 +1,35 @@
 version: "2"
+linters:
+  # on top of the standard ones: errcheck, govet, ineffassign, staticcheck, unused
+  enable:
+    - bodyclose
+    - durationcheck
+    - errorlint
+    - gocognit
+    - gocyclo
+    - gosec
+    - nilerr
+    - rowserrcheck
+    - unconvert
+    - unparam
+    - wastedassign
+  settings:
+    gocognit:
+      min-complexity: 20
+    gocyclo:
+      min-complexity: 15
+    gosec:
+      excludes:
+        - G115 # integer conversions
+        - G204 # (and G702) vips and ffmpeg run without a shell, on files this server names
+        - G304 # the paths are of the configuration, or of the temporary directory of the upload
+        - G702
+        - G703
+  exclusions:
+    rules:
+      # Too complex already when the limit was added (2026-12): simplify them and shorten this
+      # list, never add to it.
+      - linters: [gocognit, gocyclo]
+        text: "func `(\\(\\*Config\\)\\.validate|serve|\\(\\*Server\\)\\.receive|Sniff)`"
+      - linters: [gosec, unparam, gocognit, gocyclo]
+        path: _test\.go

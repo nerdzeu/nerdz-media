@@ -131,7 +131,7 @@ A JSON file, named by `CONF_FILE` (`/conf/config.json` in the image): see `confS
 ```sh
 ci/check.sh            # hadolint, shellcheck, trivy config
 ci/test.sh -count=1    # go test, with a postgres and the tools of the image, in Docker
-golangci-lint run      # the linters
+ci/lint.sh             # golangci-lint (bugs, security, complexity) and govulncheck
 
 docker build -t nerdz-media-local . && ci/image-test.sh nerdz-media-local   # the image, end to end
 ci/scan.sh nerdz-media-local                                                # trivy
